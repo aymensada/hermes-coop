@@ -27,6 +27,23 @@ irm https://raw.githubusercontent.com/aymensada/hermes-coop/main/install.ps1 -Ou
 powershell -ExecutionPolicy Bypass -File coop-install.ps1 -Name <your-peer-name> -JoinCode <INVITE_CODE>
 ```
 
+## The Party pane (desktop)
+
+Optional, after installing: adds a "Party" card to the Hermes desktop app —
+friends, tasks, activity, and invite controls pointed at your own daemon.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aymensada/hermes-coop/main/install-plugin.sh | bash
+```
+
+```powershell
+irm https://raw.githubusercontent.com/aymensada/hermes-coop/main/install-plugin.ps1 -OutFile coop-plugin.ps1
+powershell -ExecutionPolicy Bypass -File coop-plugin.ps1
+```
+
+Then in Hermes desktop: `Ctrl/Cmd+K` → **Reload desktop plugins**. The Party
+icon appears in the status bar (lower bar).
+
 ## How it works
 
 - `coopd` — a stdlib-only Python daemon (HTTP + JSON, SQLite). Binds your
