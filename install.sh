@@ -79,7 +79,7 @@ fi
 echo "[5/5] verifying"
 LOCAL_TOKEN="$(python3 -c "import json;print(json.load(open('$DIR/config.json'))['local_token'])")"
 BIND="$(python3 -c "import json;print(json.load(open('$DIR/config.json'))['bind'])")"
-for i in 1 2 3 4 5 6 7 8 9 10; do
+for i in $(seq 1 25); do
   curl -fsS -H "Authorization: Bearer $LOCAL_TOKEN" "http://${BIND}:${PORT}/ping" >/dev/null 2>&1 && break
   sleep 1
 done
