@@ -47,7 +47,8 @@ TOKEN_RE = re.compile(r"[0-9a-f]{32}\Z")             # token_hex(16)
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
 
 TASK_REQUIRED = ("task_id", "title", "from", "to", "state")
-TASK_STATES = {"proposed", "accepted", "in_progress", "done", "blocked", "interrupted"}
+TASK_STATES = {"proposed", "accepted", "in_progress", "done", "blocked", "interrupted", "needs_attention"}
+CHECKIN_STALE_S = 30 * 60  # in_progress tasks unrefreshed this long surface as needs_attention
 PRESENCE_REQUIRED = ("from", "status")
 PRESENCE_STATUS = {"online", "working", "idle", "offline"}
 ACTIVITY_REQUIRED = ("from", "kind", "message")
@@ -118,12 +119,22 @@ class Store:
             self.db.commit()
 
     def list_tasks(self):
+        now = time.time()
         with self.lock:
             rows = self.db.execute(
-                "SELECT task_id,title,from_id,to_id,state,created FROM tasks ORDER BY updated DESC"
+                "SELECT task_id,title,from_id,to_id,state,created,updated FROM tasks ORDER BY updated DESC"
             ).fetchall()
-        return [{"task_id": r[0], "title": r[1], "from": r[2], "to": r[3],
-                 "state": r[4], "created": r[5]} for r in rows]
+        out = []
+        for r in rows:
+            state = r[4]
+            # timely check-ins (DECISIONS): a stale in_progress task surfaces as
+            # needs_attention in listings; the stored state is untouched so a
+            # late check-in (re-POST) restores it.
+            if state == "in_progress" and (now - r[6]) > CHECKIN_STALE_S:
+                state = "needs_attention"
+            out.append({"task_id": r[0], "title": r[1], "from": r[2], "to": r[3],
+                        "state": state, "created": r[5], "updated": r[6]})
+        return out
 
     def add_event(self, ev):
         with self.lock:
@@ -358,6 +369,8 @@ class CoopHandler(BaseHTTPRequestHandler):
         path = cfg.get("_log_file")
         if path:
             try:
+                if os.path.isfile(path) and os.path.getsize(path) > 5 * 1024 * 1024:
+                    os.replace(path, path + ".1")  # rotate, keep one generation
                 with open(path, "a") as fh:
                     fh.write(line)
             except OSError:
@@ -392,12 +405,17 @@ class CoopHandler(BaseHTTPRequestHandler):
 
     def _auth(self):
         """Return friend name for a valid peer request, 'local' for local UI,
-        or None (fail closed). Friends are matched first so per-friend secrets
-        also work from the bind IP (e.g. same-host verification pings)."""
+        or None (fail closed). The hub's local_token is valid from ANY source
+        (the operator's desktop plugin calls the hub over the tailnet); per-
+        friend secrets are matched next so per-friend auth also works from the
+        bind IP (e.g. same-host verification pings)."""
         cfg = self.server.coop_cfg
         ip = self.client_address[0]
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if hmac.compare_digest(
+                token.encode(), str(cfg.get("local_token") or "").encode()):
+            return "local"
         for name, f in cfg.get("friends", {}).items():
             if f.get("ip") == ip:
                 secret = ""
@@ -408,9 +426,6 @@ class CoopHandler(BaseHTTPRequestHandler):
                 if secret and hmac.compare_digest(token.encode(), secret.encode()):
                     return name
                 return None  # request from a known friend IP with bad secret: fail closed
-        if ip in ("127.0.0.1", "::1", cfg.get("bind")):
-            return "local" if hmac.compare_digest(
-                token.encode(), str(cfg.get("local_token") or "").encode()) else None
         return None
 
     def _json_body(self):
