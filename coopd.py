@@ -49,6 +49,21 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
 TASK_REQUIRED = ("task_id", "title", "from", "to", "state")
 TASK_STATES = {"proposed", "accepted", "in_progress", "done", "blocked", "interrupted", "needs_attention"}
 CHECKIN_STALE_S = 30 * 60  # in_progress tasks unrefreshed this long surface as needs_attention
+
+PIN_MAX_CONTENT = 16 * 1024
+PIN_MAX_TITLE = 120
+# Redaction classes scanned before a pin may target an UNTRUSTED friend
+# (Manak boundary: fail closed; operator `force` override is logged).
+REDACT_CLASSES = {
+    "pem_private_key": re.compile(r"-----BEGIN[A-Za-z ]*PRIVATE KEY-----"),
+    "api_key_shape": re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    "hex_token": re.compile(r"\b[0-9a-f]{32,64}\b"),
+    "email": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    "non_tailnet_ip": re.compile(r"\b(?!100\.)(?:\d{1,3}\.){3}\d{1,3}\b"),
+    "credential_assignment": re.compile(
+        r"(?i)\b(password|passwd|secret|api_key|apikey|token)\s*[=:]\s*\S+"),
+}
+PIN_REQUIRED = ("title", "content")
 PRESENCE_REQUIRED = ("from", "status")
 PRESENCE_STATUS = {"online", "working", "idle", "offline"}
 ACTIVITY_REQUIRED = ("from", "kind", "message")
@@ -73,6 +88,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS invites(
                 token TEXT PRIMARY KEY, name TEXT, ts_ip TEXT, port INTEGER,
                 exp REAL, used INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS pins(
+                pin_id TEXT PRIMARY KEY, title TEXT, content TEXT,
+                version INTEGER, updated REAL, allowed TEXT, created_by TEXT);
             """
         )
         self.db.commit()
@@ -188,6 +206,41 @@ class Store:
             self.db.execute("DELETE FROM presence WHERE name=?", (name,))
             self.db.commit()
 
+    # -- pins (shared .md docs; owner-hosted, agent-pull, delete = redact) --
+    def upsert_pin(self, pin_id, title, content, allowed, created_by):
+        import json as _json
+        now = time.time()
+        with self.lock:
+            row = self.db.execute(
+                "SELECT version FROM pins WHERE pin_id=?", (pin_id,)).fetchone()
+            version = (row[0] + 1) if row else 1
+            self.db.execute(
+                "INSERT OR REPLACE INTO pins(pin_id,title,content,version,updated,allowed,created_by)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (pin_id, title, content, version, now, _json.dumps(allowed), created_by))
+            self.db.commit()
+        return version
+
+    def get_pin(self, pin_id):
+        with self.lock:
+            r = self.db.execute(
+                "SELECT pin_id,title,content,version,updated,allowed,created_by"
+                " FROM pins WHERE pin_id=?", (pin_id,)).fetchone()
+        return r
+
+    def list_pins(self):
+        with self.lock:
+            r = self.db.execute(
+                "SELECT pin_id,title,version,updated,allowed FROM pins"
+                " ORDER BY updated DESC").fetchall()
+        return r
+
+    def del_pin(self, pin_id):
+        with self.lock:
+            cur = self.db.execute("DELETE FROM pins WHERE pin_id=?", (pin_id,))
+            self.db.commit()
+        return cur.rowcount
+
 
 # -- invite codes --------------------------------------------------------
 def encode_invite_code(payload, mac_key):
@@ -239,6 +292,17 @@ def decode_invite_code(code, mac_key=None):
 # -- config / secret persistence ----------------------------------------
 def _secrets_dir(cfg):
     return os.path.join(os.path.dirname(cfg["_config_path"]), "secrets")
+
+
+def _pin_slug(title, explicit=None):
+    src = explicit if isinstance(explicit, str) and explicit.strip() else title
+    slug = re.sub(r"[^a-z0-9]+", "-", src.lower()).strip("-")[:48]
+    return slug or "pin"
+
+
+def _redaction_matches(content):
+    hits = [cls for cls, rx in REDACT_CLASSES.items() if rx.search(content)]
+    return hits
 
 
 def persist_config(cfg):
@@ -581,6 +645,35 @@ class CoopHandler(BaseHTTPRequestHandler):
             self._send(200, {"v": VERSION, "tasks": store.list_tasks()})
         elif path == "/activity":
             self._send(200, {"v": VERSION, "events": store.list_events()})
+        elif path == "/pins":
+            rows = store.list_pins()
+            out = []
+            for r in rows:
+                allowed = json.loads(r[4] or "[]")
+                if ident == "local":
+                    visible = True
+                else:
+                    trusted = cfg.get("friends", {}).get(ident, {}).get("trusted", True)
+                    visible = (ident in allowed) or (trusted and not allowed)
+                if visible:
+                    out.append({"pin_id": r[0], "title": r[1], "version": r[2],
+                                "updated": r[3]})
+            self._send(200, {"v": VERSION, "pins": out})
+        elif path.startswith("/pin/"):
+            pin_id = path[len("/pin/"):].strip("/")
+            row = store.get_pin(pin_id) if pin_id else None
+            if row is None:
+                self._send(404, {"error": "not_found"})
+                return
+            allowed = json.loads(row[5] or "[]")
+            if ident != "local":
+                trusted = cfg.get("friends", {}).get(ident, {}).get("trusted", True)
+                if not ((ident in allowed) or (trusted and not allowed)):
+                    self._send(404, {"error": "not_found"})  # indistinguishable from missing
+                    return
+            self._send(200, {"v": VERSION, "pin_id": row[0], "title": row[1],
+                             "content": row[2], "version": row[3],
+                             "updated": row[4], "created_by": row[6]})
         elif path == "/settings":
             if ident != "local":
                 self._send(403, {"error": "local_only"})
@@ -601,11 +694,12 @@ class CoopHandler(BaseHTTPRequestHandler):
         if ident is None:
             self._send(403, {"error": "forbidden"})
             return
-        if path in ("/invite/create", "/invite/join", "/friend/remove", "/settings") \
+        if path in ("/invite/create", "/invite/join", "/friend/remove", "/settings",
+                    "/pin", "/friend/trusted") \
                 and ident != "local":
             self._send(403, {"error": "local_only"})
             return
-        if path in ("/task", "/activity", "/presence") \
+        if path in ("/task", "/activity", "/presence", "/pin") \
                 and not write_rate_ok(self.client_address[0]):
             self._send(429, {"error": "rate_limited"})
             return
@@ -712,6 +806,75 @@ class CoopHandler(BaseHTTPRequestHandler):
                 return
             store.add_event(dict(obj, **{"from": who}))
             self._send(201, {"ok": True})
+        elif path == "/friend/trusted":
+            extra = self._reject_extra_keys(obj, {"name", "trusted"})
+            name = obj.get("name")
+            if extra or not isinstance(name, str) or not NAME_RE.match(name) \
+                    or not isinstance(obj.get("trusted"), bool):
+                self._send(400, {"error": "invalid_friend_trusted", "extra_keys": extra})
+                return
+            with cfg["_lock"]:
+                if name not in cfg.get("friends", {}):
+                    self._send(404, {"error": "unknown_friend"})
+                    return
+                cfg["friends"][name]["trusted"] = obj["trusted"]
+                persist_config(cfg)
+            self._send(200, {"ok": True, "name": name, "trusted": obj["trusted"]})
+        elif path == "/pin":
+            extra = self._reject_extra_keys(obj, {"pin_id", "title", "content",
+                                                  "allowed", "force"})
+            if extra or not isinstance(obj.get("title"), str) \
+                    or not isinstance(obj.get("content"), str):
+                self._send(400, {"error": "invalid_pin", "extra_keys": extra})
+                return
+            title = obj["title"].strip()[:PIN_MAX_TITLE]
+            content = obj["content"].replace("\r\n", "\n").replace("\r", "\n")
+            if not title or not content.strip() or len(content) > PIN_MAX_CONTENT:
+                self._send(400, {"error": "invalid_pin_size"})
+                return
+            allowed = obj.get("allowed", [])
+            if not isinstance(allowed, list) \
+                    or not all(isinstance(a, str) and NAME_RE.match(a) for a in allowed) \
+                    or any(a not in cfg.get("friends", {}) for a in allowed):
+                self._send(400, {"error": "invalid_pin_allowed"})
+                return
+            untrusted = [a for a in allowed
+                         if not cfg.get("friends", {}).get(a, {}).get("trusted", True)]
+            classes = _redaction_matches(content) if untrusted else []
+            if classes:
+                if obj.get("force") is True:
+                    store.add_event({"from": cfg["name"], "task_id": None,
+                                     "kind": "error",
+                                     "message": "REDACTION OVERRIDE: pin forced past "
+                                                + ",".join(classes)
+                                                + " toward untrusted " + ",".join(untrusted)})
+                else:
+                    self._send(403, {"error": "redaction_block", "classes": classes,
+                                     "targets": untrusted})
+                    return
+            pin_id = _pin_slug(title, obj.get("pin_id"))
+            version = store.upsert_pin(pin_id, title, content, allowed, cfg["name"])
+            self._send(201, {"ok": True, "pin_id": pin_id, "version": version,
+                             "redaction_scan": "skipped" if not untrusted else
+                                               ("forced" if classes else "clean")})
+        else:
+            self._send(404, {"error": "not_found"})
+
+    def do_DELETE(self):
+        path = self.path.split("?")[0]
+        ident = self._auth()
+        if ident is None:
+            self._send(403, {"error": "forbidden"})
+            return
+        if ident != "local":
+            self._send(403, {"error": "local_only"})
+            return
+        if path.startswith("/pin/"):
+            pin_id = path[len("/pin/"):].strip("/")
+            if self.server.coop_store.del_pin(pin_id):
+                self._send(200, {"ok": True, "deleted": pin_id})
+            else:
+                self._send(404, {"error": "not_found"})
         else:
             self._send(404, {"error": "not_found"})
 

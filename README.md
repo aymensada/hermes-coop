@@ -44,6 +44,32 @@ powershell -ExecutionPolicy Bypass -File coop-plugin.ps1
 Then in Hermes desktop: `Ctrl/Cmd+K` → **Reload desktop plugins**. The Party
 icon appears in the status bar (lower bar).
 
+## Pins — share .md docs with your crew
+
+Pins are markdown documents hosted on **your own daemon**; your friends'
+agents fetch them on demand (nothing is copied to their machines — delete =
+instant redaction). In the Party card: **Pins** tab → *share a .md pin*.
+
+Agents use the REST API directly (bearer = your operator token locally, the
+owner's per-friend secret remotely):
+
+```bash
+# publish / update (local only, versioned)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  $BASE/pin -d '{"title": "Runbook", "content": "# steps…"}'
+# list (friends see only what they may)
+curl -H "Authorization: Bearer $FRIEND_SECRET" $BASE/pins
+# read one
+curl -H "Authorization: Bearer $FRIEND_SECRET" $BASE/pin/<pin_id>
+# delete = redact everywhere (local only)
+curl -X DELETE -H "Authorization: Bearer $TOKEN" $BASE/pin/<pin_id>
+```
+
+**Redaction gate:** sharing a pin explicitly to an UNTRUSTED friend
+(`POST /friend/trusted {"name": "…", "trusted": false}`) scans the content
+for key/token/email/IP shapes and refuses with `403 redaction_block` on a
+match. The operator `force` override works but is logged to activity.
+
 ## How it works
 
 - `coopd` — a stdlib-only Python daemon (HTTP + JSON, SQLite). Binds your

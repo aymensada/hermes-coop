@@ -36,14 +36,24 @@ async function api(path) {
 }
 
 async function apiPost(path, body) {
-  // Local-only routes (invite/settings/friend) authenticate with the hub's
-  // local token; everything else uses this machine's per-friend secret.
-  const localOnly = path.startsWith('/invite') || path.startsWith('/settings') || path.startsWith('/friend')
+  // Local-only routes (invite/settings/friend/pin + DELETE) authenticate with
+  // the hub's local token; everything else uses this machine's per-friend secret.
+  const localOnly = path.startsWith('/invite') || path.startsWith('/settings') || path.startsWith('/friend') || path.startsWith('/pin')
   const bearer = localOnly ? HUB_TOKEN : TOKEN
   const res = await fetch(BASE + path, {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' },
     body: JSON.stringify(body || {})
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || ('coopd ' + res.status))
+  return data
+}
+
+async function apiDelete(path) {
+  const res = await fetch(BASE + path, {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer ' + HUB_TOKEN }
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(data.error || ('coopd ' + res.status))
@@ -152,6 +162,69 @@ function Tasks({ data }) {
       ]
     }, t.task_id))
   })
+}
+
+// ── Pins — shared .md docs: list / read / create / delete ───────────────────
+function Pins({ data, refetch }) {
+  const pins = (data && data.pins) || []
+  const [openId, setOpenId] = useState(null)   // pin being read
+  const [body, setBody] = useState('')         // content of the open pin
+  const [composing, setComposing] = useState(false)
+  const [title, setTitle] = useState('')
+  const [content, setContent] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState(null)
+  const open = async (id) => {
+    setOpenId(id); setBody('loading…'); setMsg(null)
+    try { setBody((await api('/pin/' + id)).content) } catch (e) { setBody('⚠ ' + e.message) }
+  }
+  const del = async (id) => {
+    setBusy(true); setMsg(null)
+    try { await apiDelete('/pin/' + id); setOpenId(null); refetch() } catch (e) { setMsg({ kind: 'err', text: e.message }) }
+    setBusy(false)
+  }
+  const publish = async () => {
+    setBusy(true); setMsg(null)
+    try { await apiPost('/pin', { title: title.trim(), content }); setTitle(''); setContent(''); setComposing(false); refetch() } catch (e) { setMsg({ kind: 'err', text: e.message }) }
+    setBusy(false)
+  }
+  if (composing) return jsx('div', { className: 'flex flex-col gap-1.5 p-2', children: [
+    jsx('input', { value: title, onChange: e => setTitle(e.target.value), placeholder: 'title',
+      className: 'bg-transparent border border-(--ui-stroke-secondary) rounded-md px-2 py-1 text-sm text-foreground outline-none focus:border-(--ui-accent)' }),
+    jsx('textarea', { value: content, onChange: e => setContent(e.target.value), placeholder: 'markdown content…', rows: 6,
+      className: 'bg-transparent border border-(--ui-stroke-secondary) rounded-md px-2 py-1 text-sm text-foreground outline-none focus:border-(--ui-accent) resize-y' }),
+    jsxs('div', { className: 'flex gap-2', children: [
+      jsx('button', { type: 'button', disabled: busy || !title.trim() || !content.trim(), onClick: publish,
+        className: 'text-xs px-2 py-1 rounded-md bg-(--ui-accent) text-(--ui-accent-foreground) disabled:opacity-40', children: 'Publish' }),
+      jsx('button', { type: 'button', onClick: () => setComposing(false),
+        className: 'text-xs px-2 py-1 text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)', children: 'Cancel' })
+    ] }),
+    msg && jsx('div', { className: 'text-xs text-red-400', children: msg.text })
+  ] })
+  if (openId) return jsx('div', { className: 'flex flex-col p-2 gap-1.5', children: [
+    jsxs('div', { className: 'flex items-center', children: [
+      jsx('button', { type: 'button', onClick: () => setOpenId(null), className: 'text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)', children: '← pins' }),
+      jsx('button', { type: 'button', disabled: busy, onClick: () => del(openId),
+        className: 'ml-auto text-xs text-red-400 hover:text-red-300 disabled:opacity-40', children: 'Delete (redact)' })
+    ] }),
+    jsx('pre', { className: 'text-xs text-foreground whitespace-pre-wrap font-mono bg-(--ui-bg-base) rounded-md p-2 overflow-y-auto max-h-56', children: body }),
+    msg && jsx('div', { className: 'text-xs text-red-400', children: msg.text })
+  ] })
+  return jsxs('div', { className: 'flex flex-col', children: [
+    jsx('button', { type: 'button', onClick: () => setComposing(true),
+      className: 'text-xs text-(--ui-accent) hover:opacity-80 px-2 py-1.5 text-left', children: '+ share a .md pin' }),
+    !pins.length
+      ? jsx('div', { className: 'text-(--ui-text-quaternary) text-xs px-2 pb-2', children: 'no pins yet — publish one for your crew' })
+      : pins.map(p => jsxs('button', {
+          type: 'button', onClick: () => open(p.pin_id),
+          className: 'px-2 py-1.5 border-b border-(--ui-stroke-secondary) last:border-b-0 text-left hover:bg-(--ui-bg-base) transition-colors',
+          children: [
+            jsx('div', { className: 'text-sm text-foreground', children: p.title }),
+            jsx('div', { className: 'text-[0.625rem] text-(--ui-text-quaternary)', children: 'v' + p.version })
+          ]
+        }, p.pin_id)),
+    msg && jsx('div', { className: 'text-xs text-red-400 px-2 pb-2', children: msg.text })
+  ] })
 }
 
 function Activity({ data }) {
@@ -415,11 +488,12 @@ function PartyCard() {
   const activity = useQuery({ queryKey: ['coop', 'activity'], queryFn: () => api('/activity'), refetchInterval: 5000, retry: 1 })
 
   const friends = (presence.data && presence.data.friends) || []
-  const tabs = [['friends', 'Friends'], ['tasks', 'Tasks'], ['activity', 'Activity']]
-  const activeData = tab === 'friends' ? presence.data : tab === 'tasks' ? tasks.data : activity.data
-  const isLoading = tab === 'friends' ? presence.isLoading : tab === 'tasks' ? tasks.isLoading : activity.isLoading
-  const isError = tab === 'friends' ? presence.isError : tab === 'tasks' ? tasks.isError : activity.isError
-  const View = tab === 'friends' ? Friends : tab === 'tasks' ? Tasks : Activity
+  const pins = useQuery({ queryKey: ['coop', 'pins'], queryFn: () => api('/pins'), refetchInterval: 15000, retry: 1 })
+  const tabs = [['friends', 'Friends'], ['tasks', 'Tasks'], ['pins', 'Pins'], ['activity', 'Activity']]
+  const activeData = tab === 'friends' ? presence.data : tab === 'tasks' ? tasks.data : tab === 'pins' ? pins.data : activity.data
+  const isLoading = tab === 'friends' ? presence.isLoading : tab === 'tasks' ? tasks.isLoading : tab === 'pins' ? pins.isLoading : activity.isLoading
+  const isError = tab === 'friends' ? presence.isError : tab === 'tasks' ? tasks.isError : tab === 'pins' ? pins.isError : activity.isError
+  const View = tab === 'friends' ? Friends : tab === 'tasks' ? Tasks : tab === 'pins' ? Pins : Activity
 
   return jsxs('div', {
     className: 'w-full max-h-full flex flex-col rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-elevated) shadow-xl overflow-hidden',
@@ -465,7 +539,9 @@ function PartyCard() {
               ? jsx('div', { className: 'text-(--ui-text-quaternary) text-xs p-3', children: 'coopd unreachable — is the Tailscale link up?' })
               : isLoading
                 ? jsx('div', { className: 'text-(--ui-text-quaternary) text-xs p-3', children: 'syncing…' })
-                : jsx(View, { data: activeData })
+                : tab === 'pins'
+                  ? jsx(Pins, { data: pins.data, refetch: pins.refetch })
+                  : jsx(View, { data: activeData })
           }),
           jsx(InviteRow, {})
         ] })
